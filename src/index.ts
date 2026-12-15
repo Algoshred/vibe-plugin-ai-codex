@@ -995,6 +995,7 @@ class CodexProvider implements AIAgentProvider {
       throw new Error(`${DISPLAY_NAME} does not support ${mode} mode`);
     }
     this.activeMode = mode;
+    this.adapter?.dispose?.();
     this.adapter = null; // Force re-creation on next use
     this.log("info", `Mode explicitly set to: ${mode}`);
   }
