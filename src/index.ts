@@ -10,7 +10,15 @@
  * binary is found, error if neither is available.
  */
 
-import { mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
@@ -237,6 +245,7 @@ interface ProviderAdapter {
   }>;
 
   healthCheck(): Promise<{ ok: boolean; message?: string }>;
+  dispose?(): void;
 }
 
 // ── Constants ───────────────────────────────────────────────────────────
@@ -585,30 +594,124 @@ export function permissionFlags(mode: PermissionMode | undefined): string[] {
   }
 }
 
+const AUTH_OWNER_MARKER = ".vibe-auth-owner";
+
+function sanitizePathSegment(value: string): string {
+  const cleaned = value
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "default";
+}
+
+function hashSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+interface CodexCliAdapterOptions {
+  dataDir?: string;
+  profileName?: string;
+  instanceId?: string;
+  spawnFn?: typeof Bun.spawn;
+}
+
 class CodexCliAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "cli";
   private readonly resolveApiKey: () => Promise<string | undefined>;
-  private loggedInKey: string | null = null;
+  private readonly instanceId: string;
+  private readonly scopedHomeDir: string;
+  private readonly spawnFn: typeof Bun.spawn;
+  private loggedInState: { home: string; keyHash: string } | null = null;
+  private createdScopedHome = false;
 
-  constructor(resolveApiKey: () => Promise<string | undefined>) {
+  constructor(
+    resolveApiKey: () => Promise<string | undefined>,
+    options: CodexCliAdapterOptions = {},
+  ) {
     this.resolveApiKey = resolveApiKey;
+    this.instanceId = options.instanceId ?? crypto.randomUUID();
+    this.spawnFn = options.spawnFn ?? Bun.spawn.bind(Bun);
+    const profileSegment = sanitizePathSegment(
+      options.profileName ?? "default",
+    );
+    const baseDir = options.dataDir?.trim()
+      ? join(options.dataDir.trim(), "codex-home")
+      : tmpdir();
+    this.scopedHomeDir = join(
+      baseDir,
+      `vibe-codex-home-${profileSegment}-${process.pid}-${this.instanceId}`,
+    );
   }
 
   /**
-   * Codex CLI auth dir. We keep it OFF the operator's default `~/.codex` so
-   * an API key the user saved in the agent never clobbers (or is shadowed by)
-   * a personal `codex login`. An explicit CODEX_HOME still wins for operators
-   * who deliberately set one.
+   * Resolve the Codex CLI auth directory.
+   *
+   * Uses an agent-instance-scoped directory by default (never a shared global
+   * temp path) with restrictive 0700 permissions so concurrent profiles or
+   * processes cannot clobber each other's credentials. An explicit CODEX_HOME
+   * operator override is still preserved.
    */
+  resolveCodexHome(): { home: string; isExplicit: boolean } {
+    const explicit = process.env["CODEX_HOME"]?.trim();
+    if (explicit) {
+      return { home: explicit, isExplicit: true };
+    }
+    return { home: this.scopedHomeDir, isExplicit: false };
+  }
+
   private codexHome(): string {
-    const home =
-      process.env["CODEX_HOME"]?.trim() || join(tmpdir(), "vibe-codex-home");
+    const { home, isExplicit } = this.resolveCodexHome();
     try {
-      mkdirSync(home, { recursive: true });
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      if (!isExplicit) {
+        this.createdScopedHome = true;
+        try {
+          chmodSync(home, 0o700);
+        } catch {
+          /* best effort on platforms without POSIX chmod */
+        }
+      }
     } catch {
       /* best effort — exec will surface a real error if the dir is unusable */
     }
     return home;
+  }
+
+  private isOwnedAuthState(home: string, expectedKeyHash: string): boolean {
+    try {
+      const raw = readFileSync(join(home, AUTH_OWNER_MARKER), "utf-8");
+      const parsed = JSON.parse(raw) as {
+        instanceId?: unknown;
+        keyHash?: unknown;
+      };
+      return (
+        parsed.instanceId === this.instanceId &&
+        parsed.keyHash === expectedKeyHash
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private recordOwnedAuthState(home: string, keyHash: string): void {
+    const markerPath = join(home, AUTH_OWNER_MARKER);
+    try {
+      writeFileSync(
+        markerPath,
+        JSON.stringify({ instanceId: this.instanceId, keyHash }),
+        { mode: 0o600 },
+      );
+      chmodSync(markerPath, 0o600);
+    } catch {
+      /* best effort */
+    }
+    const authFile = join(home, "auth.json");
+    try {
+      if (existsSync(authFile)) {
+        chmodSync(authFile, 0o600);
+      }
+    } catch {
+      /* best effort */
+    }
   }
 
   /**
@@ -616,12 +719,21 @@ class CodexCliAdapter implements ProviderAdapter {
    * NOT from the OPENAI_API_KEY env var, so injecting the env alone leaves it
    * unauthenticated. When the user has saved a key we write it into our scoped
    * CODEX_HOME via `codex login --with-api-key` (reads the key from stdin),
-   * once per distinct key. With no key we leave whatever auth already exists.
+   * and bind the cached auth state to both the target directory and on-disk
+   * ownership marker so external mutations trigger re-authentication.
    */
   private async ensureAuth(home: string): Promise<void> {
     const apiKey = (await this.resolveApiKey())?.trim();
-    if (!apiKey || apiKey === this.loggedInKey) return;
-    const proc = Bun.spawn([CLI_BIN, "login", "--with-api-key"], {
+    if (!apiKey) return;
+    const keyHash = hashSecret(apiKey);
+    if (
+      this.loggedInState?.home === home &&
+      this.loggedInState.keyHash === keyHash &&
+      this.isOwnedAuthState(home, keyHash)
+    ) {
+      return;
+    }
+    const proc = this.spawnFn([CLI_BIN, "login", "--with-api-key"], {
       stdin: "pipe",
       stdout: "ignore",
       stderr: "pipe",
@@ -632,12 +744,25 @@ class CodexCliAdapter implements ProviderAdapter {
     await proc.stdin.end();
     const exitCode = await proc.exited;
     if (exitCode === 0) {
-      this.loggedInKey = apiKey;
+      this.loggedInState = { home, keyHash };
+      this.recordOwnedAuthState(home, keyHash);
     } else {
       const stderr = await new Response(proc.stderr).text();
       throw new Error(
         `Codex CLI login failed (exit ${exitCode}): ${stderr.trim()}`,
       );
+    }
+  }
+
+  dispose(): void {
+    this.loggedInState = null;
+    if (this.createdScopedHome) {
+      this.createdScopedHome = false;
+      try {
+        rmSync(this.scopedHomeDir, { recursive: true, force: true });
+      } catch {
+        /* best effort cleanup */
+      }
     }
   }
 
@@ -688,7 +813,7 @@ class CodexCliAdapter implements ProviderAdapter {
     const home = this.codexHome();
     await this.ensureAuth(home);
 
-    const proc = Bun.spawn([CLI_BIN, ...args], {
+    const proc = this.spawnFn([CLI_BIN, ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -783,6 +908,7 @@ interface ManagedSession {
 
 class CodexProvider implements AIAgentProvider {
   readonly name = PROVIDER_NAME;
+  private readonly profileCtx?: ProfileContext;
   private sessions = new Map<string, ManagedSession>();
   private logIngester: LogIngester | null = null;
   private hostServices: HostServices | null = null;
@@ -790,6 +916,15 @@ class CodexProvider implements AIAgentProvider {
   private activeMode: ProviderMode | null = null;
   private adapter: ProviderAdapter | null = null;
   private cachedApiKey: string | undefined;
+
+  constructor(profileCtx?: ProfileContext) {
+    this.profileCtx = profileCtx;
+  }
+
+  dispose(): void {
+    this.adapter?.dispose?.();
+    this.adapter = null;
+  }
 
   setHostServices(hs: HostServices): void {
     this.hostServices = hs;
@@ -886,7 +1021,10 @@ class CodexProvider implements AIAgentProvider {
     this.adapter =
       mode === "sdk"
         ? new CodexSdkAdapter(() => this.resolveApiKey())
-        : new CodexCliAdapter(() => this.resolveApiKey());
+        : new CodexCliAdapter(() => this.resolveApiKey(), {
+            dataDir: this.profileCtx?.dataDir,
+            profileName: this.profileCtx?.name,
+          });
     this.activeMode = mode;
     this.log("info", `Adapter initialized in ${mode} mode`);
     return this.adapter;
@@ -1402,51 +1540,56 @@ function createPrereqsRoutes() {
 const PLUGIN_NAME = "codex";
 const PLUGIN_VERSION = "1.0.0";
 
-const provider = new CodexProvider();
-
-const lifecycle = createLifecycleHooks({
-  name: PLUGIN_NAME,
-  telemetryEventName: "ai.provider.ready",
-  onInit: (hostServices: HostServices) => {
-    provider.setHostServices(hostServices);
-    new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
-      "ai.provider.ready",
-      { provider: PLUGIN_NAME },
-    );
-  },
-  onShutdown: () => {
-    for (const [id] of (provider as CodexProvider)["sessions"]) {
-      provider.destroySession(id).catch(() => {});
-    }
-  },
-});
-
 type CodexVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
 };
 
-export const createPlugin = (_ctx: ProfileContext): CodexVibePlugin => ({
-  capabilities: {
-    secrets: "read",
-    subprocess: true,
-    gateway: false,
-    telemetry: true,
-  },
-  name: PLUGIN_NAME,
-  version: PLUGIN_VERSION,
-  description:
-    "OpenAI Codex AI agent provider for VibeControls (dual-mode: SDK + CLI)",
-  tags: ["provider", "integration"],
-  apiPrefix: API_PREFIX,
-  prerequisites: [
-    {
-      name: CLI_COMMAND,
-      kind: "npm",
-      requiresSudo: false,
+export { CodexCliAdapter };
+
+export const createPlugin = (ctx: ProfileContext): CodexVibePlugin => {
+  const provider = new CodexProvider(ctx);
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "ai.provider.ready",
+    onInit: (hostServices: HostServices) => {
+      provider.setHostServices(hostServices);
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
+        "ai.provider.ready",
+        { provider: PLUGIN_NAME },
+      );
     },
-  ],
-  providers: { ai: provider },
-  createRoutes: () => createPrereqsRoutes(),
-  onServerStart: lifecycle.onServerStart,
-  onServerStop: lifecycle.onServerStop,
-});
+    onShutdown: () => {
+      for (const [id] of (provider as CodexProvider)["sessions"]) {
+        provider.destroySession(id).catch(() => {});
+      }
+      provider.dispose();
+    },
+  });
+
+  return {
+    capabilities: {
+      secrets: "read",
+      subprocess: true,
+      gateway: false,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "OpenAI Codex AI agent provider for VibeControls (dual-mode: SDK + CLI)",
+    tags: ["provider", "integration"],
+    apiPrefix: API_PREFIX,
+    prerequisites: [
+      {
+        name: CLI_COMMAND,
+        kind: "npm",
+        requiresSudo: false,
+      },
+    ],
+    providers: { ai: provider },
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+};
